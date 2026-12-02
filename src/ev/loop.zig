@@ -1874,22 +1874,6 @@ pub const Loop = struct {
         }
     }
 
-    /// Sim: an op that can park on a datagram socket: a receive or a poll
-    /// for reading, also one with `dontwait` (the one-waiter rule counts
-    /// every such submit, as on a pipe end).
-    fn simDgramMayWait(c: *Completion) bool {
-        return switch (c.op) {
-            .net_recvfrom, .net_recvmsg => true,
-            // Only on a connected socket can a NetRecv wait (round 2 of the
-            // review, finding 4): on an unconnected or closed one it ends
-            // `OperationNotSupported` at once, as before t-4167, and the
-            // one-waiter rule never sees it.
-            .net_recv => sim.dgramIsConnected(c.cast(NetRecv).handle),
-            .net_poll => c.cast(NetPoll).event == .recv,
-            else => false,
-        };
-    }
-
     /// Sim: what a parked datagram op waits for: only a receive or a poll
     /// for reading ever parks (`tryDgramOp`).
     fn simDgramWait(c: *const Completion) sim.DgramWait {
@@ -1925,9 +1909,10 @@ pub const Loop = struct {
     /// parks on the socket, and the datagram's landing makes it due
     /// (`sim.land`). A result is due at once, with no seeded delay: unlike a
     /// pipe, a datagram's timing is the wire's (`sim.wire_latency_ns`).
+    /// Several ops may wait on one socket: the protocol above
+    /// `sim.dgramPark`.
     fn submitSimDgram(c: *Completion) void {
         const id = sim.dgramOpStart(c, simOpHandle(c));
-        if (simDgramMayWait(c)) sim.dgramRefuseSecondWaiter(simOpHandle(c).?, id);
         if (tryDgramOp(c)) {
             sim.dgramOpDone(c, id);
         } else {
@@ -2107,6 +2092,33 @@ pub const Loop = struct {
         return true;
     }
 
+    /// Sim: the harvest of `woken`, an op waiting on the open datagram
+    /// socket `h`. Runs the waiters from the oldest and takes out each that
+    /// finishes, until one would block (src/ev/sockreg.zig `service`); then
+    /// completes those in that order. `woken`, if it did not finish, keeps
+    /// its place. The protocol is above `sim.dgramPark`.
+    fn serviceSimDgram(self: *Loop, h: i32, woken: *Completion, woken_id: u32) void {
+        var finished: [sim.max_dgram_waiters]sim.DgramParked = undefined;
+        var n: usize = 0;
+        while (sim.dgramHeadWaiter(h)) |w| {
+            if (!tryDgramOp(@ptrCast(@alignCast(w.c)))) break;
+            sim.dgramPopHead(h);
+            finished[n] = w;
+            n += 1;
+        }
+        // Before any completion: a callback can free `woken`'s frame.
+        if (!woken.has_result) sim.dgramUnwake(h, woken, woken_id);
+        for (finished[0..n]) |w| {
+            // An earlier completion's callback can cancel a later one; the
+            // cancel keeps its result and completes it (`cancelSimIo`).
+            if (!sim.isLive(w.c, w.id)) continue;
+            const c: *Completion = @ptrCast(@alignCast(w.c));
+            sim.endOp(w.c, w.id);
+            sim.emit(.io_complete, @backingInt(c.op), w.id);
+            self.state.markCompleted(c);
+        }
+    }
+
     /// Sim: called from `cancelLocal`, inside the pin's cancel pass. An op
     /// that already has its result keeps it (the cancel lost the race);
     /// otherwise it ends `Canceled`. `cancelLocal`'s epilogue dispatches.
@@ -2141,8 +2153,10 @@ pub const Loop = struct {
                 if (!sim.isDgramFd(h)) break :dgram;
                 if (!sim.dgramOpOnItsSocket(buf[i].c, buf[i].id, h)) {
                     c.setError(error.FileDescriptorNotASocket);
-                } else if (!tryDgramOp(c)) {
-                    sim.dgramPark(h, c, buf[i].id, simDgramWait(c));
+                } else {
+                    // It still waits on its socket. The service completes
+                    // it if it finishes, with every other waiter that does.
+                    self.serviceSimDgram(h, c, buf[i].id);
                     continue;
                 }
             }

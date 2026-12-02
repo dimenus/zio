@@ -695,7 +695,7 @@ fn digestNet(h: *std.hash.Wyhash) void {
     }
     for (dgrams) |s| {
         var e: [24]u8 = undefined;
-        e[0] = @intFromBool(s.used) | (@as(u8, @intFromBool(s.bound)) << 1) | (@as(u8, @intFromBool(s.nonblocking)) << 2) | (@as(u8, @intFromBool(s.dst_addr)) << 3) | (@as(u8, @intFromBool(s.parked != null)) << 4);
+        e[0] = @intFromBool(s.used) | (@as(u8, @intFromBool(s.bound)) << 1) | (@as(u8, @intFromBool(s.nonblocking)) << 2) | (@as(u8, @intFromBool(s.dst_addr)) << 3) | (@as(u8, @intFromBool(firstUnwoken(&s) != null)) << 4);
         @memcpy(e[1..5], &s.local.ip);
         std.mem.writeInt(u16, e[5..7], s.local.port, .little);
         std.mem.writeInt(u32, e[7..11], @intCast(s.byte_limit), .little);
@@ -708,11 +708,25 @@ fn digestNet(h: *std.hash.Wyhash) void {
         // Which op waits here, and for what: a datagram to this socket
         // completes it, so two runs with the ops swapped differ.
         var pk: [5]u8 = @splat(0);
-        if (s.parked) |p| {
+        if (firstUnwoken(&s)) |p| {
             std.mem.writeInt(u32, pk[0..4], p.id, .little);
             pk[4] = @backingInt(p.wait);
         }
         h.update(&pk);
+        // With two or more waiters, every one in queue order, and whether it
+        // is woken: the order decides which gets the next datagram. A socket
+        // with one waiter or none hashes only the bytes above, which are
+        // what it hashed before a socket could hold more than one, so those
+        // runs keep their digests.
+        if (s.waiters_len > 1) {
+            var wb: [6]u8 = undefined;
+            for (s.waiters[0..s.waiters_len], 0..) |w, k| {
+                wb[0] = @intCast(k);
+                std.mem.writeInt(u32, wb[1..5], w.id, .little);
+                wb[5] = @backingInt(w.wait) | (@as(u8, @intFromBool(w.woken)) << 7);
+                h.update(&wb);
+            }
+        }
     }
     // Only for a run that connected a socket (a run without keeps its
     // digests): the ICMP count, and each socket's peer, pending error,
@@ -886,8 +900,12 @@ fn resolve(c: *anyopaque, id: u32) void {
         }
     }
     for (&dgrams) |*d| {
-        if (d.unresolved) |u| {
-            if (u.c == c and u.id == id) d.unresolved = null;
+        var k: usize = 0;
+        while (k < d.waiters_len) : (k += 1) {
+            if (d.waiters[k].c == c and d.waiters[k].id == id) {
+                removeWaiter(d, k);
+                break;
+            }
         }
     }
     for (&streams) |*t| {
@@ -1339,8 +1357,12 @@ pub fn shutdownFd(fd: i32, how: ShutdownHow, c: *anyopaque) enum { due, bad_fd }
 
 pub fn cancelIo(c: *anyopaque) ?u32 {
     for (&dgrams) |*d| {
-        if (d.parked) |p| {
-            if (p.c == c) d.parked = null;
+        var k: usize = 0;
+        while (k < d.waiters_len) : (k += 1) {
+            if (d.waiters[k].c == c) {
+                removeWaiter(d, k);
+                break;
+            }
         }
     }
     for (&streams) |*t| {
@@ -1454,6 +1476,10 @@ pub const Ip4 = struct {
 };
 
 pub const max_dgram = 64;
+/// The most ev receives and polls for reading that wait on one datagram
+/// socket at a time; one more refuses by name (`dgramPark`). A program
+/// that keeps a few receives in flight per socket stays far below it.
+pub const max_dgram_waiters = 64;
 /// Every sim fd number: pipe ends first, then datagram sockets.
 const sim_fd_count = max_ends + max_dgram;
 pub const max_datagram_len = 65507;
@@ -1503,12 +1529,11 @@ const Dgram = struct {
     /// plus `datagram_overhead`.
     charged: usize = 0,
     stats: DatagramStats = .{},
-    /// An ev op waiting for a datagram (a receive, or a poll for reading):
-    /// a landing or a close makes it due now.
-    parked: ?DgramParked = null,
-    /// That op until it has its result: parked, or woken and not yet
-    /// harvested. One at a time (`dgramRefuseSecondWaiter`).
-    unresolved: ?DgramParked = null,
+    /// The ev ops waiting for a datagram (receives, and polls for reading),
+    /// oldest first: the waiter queue of the protocol above
+    /// `dgramPark`. `waiters[0..waiters_len]` are live.
+    waiters: [max_dgram_waiters]DgramParked = undefined,
+    waiters_len: usize = 0,
     /// The peer `connect` fixed (`dgramConnect`); null for an unconnected
     /// socket.
     peer: ?Ip4 = null,
@@ -2334,8 +2359,8 @@ fn ringWrite(d: *Dgram, off: usize, in: []const u8) void {
     @memcpy(d.ring[0 .. in.len - first], in[first..]);
 }
 
-/// `close`: frees the socket, its port and its queue, and wakes an ev op
-/// parked on it. Datagrams already on the wire to its address land in
+/// `close`: frees the socket, its port and its queue, and wakes every ev
+/// op waiting on it, in queue order. Datagrams already on the wire to its address land in
 /// whatever socket holds that address then.
 pub fn dgramClose(fd: i32) void {
     refuseOtherThread("sim socket close");
@@ -2344,9 +2369,8 @@ pub fn dgramClose(fd: i32) void {
     // a test of close does not hang. It completes FileDescriptorNotASocket.
     // The op's generation no longer matches the slot's, so its harvest
     // ends it whatever the fd number holds by then.
-    if (d.parked) |p| {
-        d.parked = null;
-        pushDueAt(p.c, .dgram, p.id, clock_ns);
+    for (d.waiters[0..d.waiters_len]) |w| {
+        if (!w.woken) pushDueAt(w.c, .dgram, w.id, clock_ns);
     }
     freeQueue(d);
     d.* = .{};
@@ -2418,35 +2442,95 @@ pub fn dgramOpDone(c: *anyopaque, id: u32) void {
 /// only learns it is there. Both are in the state digest.
 pub const DgramWait = enum(u8) { recv = 1, poll = 2 };
 
-const DgramParked = struct {
+pub const DgramParked = struct {
     c: *anyopaque,
     id: u32,
     wait: DgramWait,
+    /// A landing or a close made it due now, and its harvest has not run
+    /// yet. It keeps its place in the queue meanwhile.
+    woken: bool = false,
 };
+
+// ---- Several ev ops waiting on one datagram socket ----
+//
+// A socket holds a queue of waiting ev ops (receives, and polls for
+// reading), oldest first, and serves them in the order the epoll and kqueue
+// backends do (src/ev/sockreg.zig: `park` pushes at the tail, `service`
+// runs the waiters from the head):
+//
+// - A submit tries its receive or poll first, even when ops wait before it
+//   (sockreg `submitIo`): a datagram that landed, and whose waiter is not
+//   harvested yet, goes to the new op. Only an op that cannot finish parks,
+//   at the tail (`dgramPark`).
+// - A landing (a datagram, or an ICMP that sets the pending error) wakes
+//   every waiter not woken yet: each is due now, in queue order, and stays
+//   in the queue (`wakeParked`).
+// - The harvest of a woken waiter services the socket
+//   (`Loop.serviceSimDgram`): from the head, it runs each waiter's receive
+//   or poll and takes out each one that finishes, and stops at the first
+//   that would block, as `service` stops at EAGAIN. Then it completes the
+//   finished ones in queue order. The harvested waiter, if it did not
+//   finish, stays where it is and is no longer woken (`dgramUnwake`); the
+//   next landing wakes it again.
+// - A cancel (also a timeout's) takes one waiter out; the others keep their
+//   order, as sockreg `detach` does. A waiter that a service already
+//   finished keeps its result: the cancel loses.
+// - A close makes every waiter due; each ends FileDescriptorNotASocket.
+//
+// What the seed decides: the order of a harvest batch, so where in it a
+// socket is serviced and what earlier callbacks did first. Never which
+// waiter gets which datagram: that is the queue's order.
 
 pub fn dgramPark(fd: i32, c: *anyopaque, id: u32, wait: DgramWait) void {
     const d = dgramSlot("an ev receive or poll", fd);
-    if (d.parked != null) panic("sim: two ev ops parked on sim datagram socket {d}", .{fd});
-    if (d.unresolved) |u| {
-        if (u.c != c or u.id != id) panic("sim: op {d} parks on sim datagram socket {d}, whose unresolved op is {d}", .{ id, fd, u.id });
+    for (d.waiters[0..d.waiters_len]) |w| {
+        if (w.c == c) panic("sim: op {d} parks on sim datagram socket {d}, where op {d} at its address already waits", .{ id, fd, w.id });
     }
-    d.parked = .{ .c = c, .id = id, .wait = wait };
-    d.unresolved = d.parked;
+    if (d.waiters_len == max_dgram_waiters) panic("sim: op {d} would be ev receive or poll number {d} waiting on sim datagram socket {d}: the sim holds at most {d} (max_dgram_waiters)", .{ id, max_dgram_waiters + 1, fd, max_dgram_waiters });
+    d.waiters[d.waiters_len] = .{ .c = c, .id = id, .wait = wait };
+    d.waiters_len += 1;
 }
 
-/// A sim datagram socket takes one unresolved ev receive or poll for
-/// reading at a time (parked, or woken and not yet harvested); a second
-/// refuses at submit, whatever it would do. Between a landing and a woken
-/// op's harvest, a callback earlier in the batch could otherwise submit one
-/// that takes the datagram and another that parks, and the woken op's
-/// harvest would find its slot taken (round 3, the datagram side of findings
-/// 2 and 3). A layer receive (`recvDatagram`) can still take the datagram;
-/// then the woken op parks again.
-pub fn dgramRefuseSecondWaiter(fd: i32, new_id: u32) void {
-    if (!dgramIsOpen(fd)) return;
-    const d = &dgrams[dgramIndex(fd)];
-    const u = d.unresolved orelse return;
-    panic("sim: a second ev receive or poll while one is {s}, on sim datagram socket {d} (op {d}; the new op {d}): a sim datagram socket takes one unresolved ev receive or poll for reading at a time", .{ if (d.parked != null) "parked" else "woken and not yet harvested", fd, u.id, new_id });
+/// The oldest op waiting on the open socket `fd`, or null.
+pub fn dgramHeadWaiter(fd: i32) ?DgramParked {
+    const d = dgramSlot("a service of the waiting ev ops", fd);
+    if (d.waiters_len == 0) return null;
+    return d.waiters[0];
+}
+
+/// Takes out the oldest waiter of `fd`, which finished in a service.
+pub fn dgramPopHead(fd: i32) void {
+    const d = dgramSlot("a service of the waiting ev ops", fd);
+    if (d.waiters_len == 0) panic("sim: a service took a waiter from sim datagram socket {d}, which has none", .{fd});
+    removeWaiter(d, 0);
+}
+
+/// The woken op (`c`, `id`) did not finish at its harvest: it waits on in
+/// its place, until the next landing wakes it.
+pub fn dgramUnwake(fd: i32, c: *anyopaque, id: u32) void {
+    const d = dgramSlot("a harvest of a waiting ev op", fd);
+    for (d.waiters[0..d.waiters_len]) |*w| {
+        if (w.c == c and w.id == id) {
+            if (!w.woken) panic("sim: op {d} on sim datagram socket {d} was harvested, but not woken", .{ id, fd });
+            w.woken = false;
+            return;
+        }
+    }
+    panic("sim: op {d} was harvested on sim datagram socket {d} with no result, and does not wait there", .{ id, fd });
+}
+
+fn removeWaiter(d: *Dgram, k: usize) void {
+    std.mem.copyForwards(DgramParked, d.waiters[k .. d.waiters_len - 1], d.waiters[k + 1 .. d.waiters_len]);
+    d.waiters_len -= 1;
+}
+
+/// The oldest waiter not woken: what the state digest called "the parked
+/// op" when a socket held one waiter at most.
+fn firstUnwoken(d: *const Dgram) ?DgramParked {
+    for (d.waiters[0..d.waiters_len]) |w| {
+        if (!w.woken) return w;
+    }
+    return null;
 }
 
 pub fn dgramIsOpen(fd: i32) bool {
@@ -2712,8 +2796,8 @@ fn land(w: WireDatagram) void {
     wakeParked(d);
 }
 
-/// A landing makes the op parked on its socket due now; `takeDue` takes it in
-/// the same call. Between that and the op's own harvest, earlier entries of
+/// A landing makes every op waiting on its socket and not woken yet due
+/// now, in queue order; `takeDue` takes them in the same call. Between that and the op's own harvest, earlier entries of
 /// the batch run their callbacks, and one of them (or a task it runs) can
 /// close the socket and reuse its number. So the harvest checks the op's
 /// socket generation (`dgramOpOnItsSocket`), not the fd number. `pushDueAt`
@@ -2721,9 +2805,11 @@ fn land(w: WireDatagram) void {
 /// step would widen that window to every task, and the generation check is
 /// the guard, that refusal only a second one.
 fn wakeParked(d: *Dgram) void {
-    const p = d.parked orelse return;
-    d.parked = null;
-    pushDueAt(p.c, .dgram, p.id, clock_ns);
+    for (d.waiters[0..d.waiters_len]) |*w| {
+        if (w.woken) continue;
+        w.woken = true;
+        pushDueAt(w.c, .dgram, w.id, clock_ns);
+    }
 }
 
 /// A datagram found no socket at its landing (none bound there, or a
@@ -10154,13 +10240,12 @@ test "sim: dgram ev refuses: a real fd in a sim op" {
 /// woken one. Raw ops on the test task's loop, each with a callback (a
 /// completion with none would be read as a task wake).
 const second_waiter = struct {
-    const Raw = union { recv: dg.ev.NetRecv, send: dg.ev.NetSend, recvfrom: dg.ev.NetRecvFrom };
+    const Raw = union { recv: dg.ev.NetRecv, send: dg.ev.NetSend };
     var ops: [6]Raw = undefined;
     var iovs: [6][1]dg.os_net.iovec = undefined;
     var ciovs: [6][1]dg.os_net.iovec_const = undefined;
     var bufs: [6][4096]u8 = undefined;
     var fds: [2]i32 = undefined;
-    var first: bool = true;
 
     fn noop(_: *dg.ev.Loop, _: *dg.ev.Completion) void {}
 
@@ -10201,40 +10286,6 @@ const second_waiter = struct {
         loop.add(send(3, fds[1], 100));
         loop.add(send(4, fds[1], 10));
         try dg.rt_mod.sleep(.fromMilliseconds(20));
-    }
-
-    /// Receives on sockets X and Y woken by landings at one time. The first
-    /// one's callback submits two receives on the other's socket, whose
-    /// receive is woken and later in the batch. Before the rule, the first
-    /// took the datagram, the second parked, and the woken receive's harvest
-    /// found it in its slot.
-    fn onDgram(loop: *dg.ev.Loop, c: *dg.ev.Completion) void {
-        if (!first) return;
-        first = false;
-        const k: usize = @intFromPtr(c.userdata.?) - 1;
-        for (2..4) |j| {
-            ops[j] = .{ .recvfrom = dg.ev.NetRecvFrom.init(fds[1 - k], .fromSlice(&bufs[j], &iovs[j]), .{}, null, null) };
-            ops[j].recvfrom.c.callback = noop;
-            loop.add(&ops[j].recvfrom.c);
-        }
-    }
-
-    fn dgrams() !void {
-        first = true;
-        const loop = &dg.rt_mod.getCurrentExecutor().loop;
-        const tx = try dg.open();
-        defer dg.os_net.close(tx);
-        for (0..2) |k| {
-            fds[k] = try dg.open();
-            try dg.bindTo(fds[k], dg.addr(127, 0, 0, 1, 0));
-            ops[k] = .{ .recvfrom = dg.ev.NetRecvFrom.init(fds[k], .fromSlice(&bufs[k], &iovs[k]), .{}, null, null) };
-            ops[k].recvfrom.c.flags.defer_callback = false;
-            ops[k].recvfrom.c.callback = onDgram;
-            ops[k].recvfrom.c.userdata = @ptrFromInt(k + 1);
-            loop.add(&ops[k].recvfrom.c);
-        }
-        for (0..2) |k| _ = try dg.sendFrom(tx, dg.addr(127, 0, 0, 1, (try dg.local(fds[k])).port), null, "x");
-        try dg.rt_mod.sleep(.fromMilliseconds(1));
     }
 };
 
@@ -10492,29 +10543,6 @@ test "sim: pipe refuses: a second ev send on an end whose send is woken and not 
     try refusal("sim: pipe refuses: a second ev send on an end whose send is woken and not yet harvested", "sim: a second ev send while one is woken and not yet harvested, on sim pipe fd 100001", struct {
         fn body() !void {
             try dg.run(1, second_waiter.sends);
-        }
-    }.body);
-}
-
-test "sim: dgram ev refuses: a second ev receive on a socket whose receive is woken and not yet harvested, from a callback earlier in the batch" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    try refusal("sim: dgram ev refuses: a second ev receive on a socket whose receive is woken and not yet harvested, from a callback earlier in the batch", "sim: a second ev receive or poll while one is woken and not yet harvested, on sim datagram socket", struct {
-        fn body() !void {
-            try dg.run(1, second_waiter.dgrams);
-        }
-    }.body);
-}
-
-test "sim: dgram ev refuses: two ev ops parked on one socket" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    try refusal("sim: dgram ev refuses: two ev ops parked on one socket", "sim: a second ev receive or poll while one is parked, on sim datagram socket 100032", struct {
-        fn body() !void {
-            try r3.up();
-            dg_park.rx = try dg.open();
-            try dg.bindTo(dg_park.rx, dg.addr(127, 0, 0, 1, 0));
-            _ = try r3.rt.spawn(dg_park.recvThenRecord, .{});
-            _ = try r3.rt.spawn(dg_park.pollThenRecord, .{});
-            try r3.rt.sleep(.fromMilliseconds(1));
         }
     }.body);
 }
@@ -11327,6 +11355,7 @@ test {
     _ = @import("sim_stream_fault_test.zig");
     _ = @import("sim_stream_op_model_test.zig");
     _ = @import("sim_dgram_connect_test.zig");
+    _ = @import("sim_dgram_waiters_test.zig");
 }
 
 // ---- Phase 1: the native-exit refusals, one test per class of exit ----

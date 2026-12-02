@@ -75,13 +75,19 @@
 //   was received once, dropped by a reset, or left at an end closed for
 //   reading.
 // - probes (`ZIO_OP_MODEL_PROBE`, run by the parent in their own children):
-//   a second ev receive, a second ev send, and a second datagram receive
-//   inside a harvest, each behind a woken op; the sim must refuse each.
+//   a second ev receive and a second ev send on a pipe end, each behind a
+//   woken op, which the sim must refuse; and a second datagram receive
+//   inside a harvest behind a woken one, which must take the woken one's
+//   datagram at submit, with the woken one waiting on (the protocol above
+//   `sim.dgramPark`), and the run must then hold every check to its end.
 //
 // Rules the generator keeps, so that the model has one answer:
 // - One ev receive or poll for reading per socket, and one ev receive and
-//   one ev send per pipe end, until it completes: the sim refuses a second
-//   (`refuseSecondPipeWaiter`, `dgramRefuseSecondWaiter`).
+//   one ev send per pipe end, until it completes. The sim refuses a second
+//   on a pipe end (`refuseSecondPipeWaiter`). A socket takes several
+//   (t-5120), but this model keeps one waiter per socket so its runs stay
+//   the ones recorded before; several waiters are tested in
+//   `sim_dgram_waiters_test.zig` and by the `dgram` probe.
 // - No op on a pipe end after the program closed it.
 // - Within one virtual instant, each destination port gets datagrams from
 //   one source only: the sim orders flows due at one time by the seed, and
@@ -459,8 +465,9 @@ const Counts = struct {
     }
 };
 
-/// A refusal probe (`ZIO_OP_MODEL_PROBE`): at its first chance the child
-/// submits a second ev op behind a woken one, which the sim must refuse.
+/// A probe (`ZIO_OP_MODEL_PROBE`): at its first chance the child submits a
+/// second ev op behind a woken one. On a pipe end (`recv`, `send`) the sim
+/// must refuse it; on a datagram socket (`dgram`) it takes the datagram.
 const Probe = enum { none, recv, send, dgram };
 
 const M = struct {
@@ -483,6 +490,7 @@ const M = struct {
     var last_timer_clock: u64 = std.math.maxInt(u64);
     var last_timer_poll: u64 = 0;
     var probe: Probe = .none;
+    var probe_fired: bool = false;
     var in_proof: bool = false;
     var proof_done: bool = false;
     var wire: std.ArrayList(MWire) = .empty;
@@ -1080,8 +1088,8 @@ fn buildDgramRecv(i: u8, sock_idx: u8, allow_dontwait: bool) ?*Slot {
     const sk = &M.socks[sock_idx];
     const r = M.r();
     const dontwait = allow_dontwait and r.uintLessThan(u8, 5) == 0;
-    // One unresolved ev receive or poll for reading per socket: any second
-    // one refuses (`sim.dgramRefuseSecondWaiter`).
+    // One waiting ev receive or poll for reading per socket: the model's
+    // rule, not the sim's (see "Rules the generator keeps").
     if (sk.waiting != null) return null;
     const s = initSlot(i, .d_recv);
     s.fd = sk.fd;
@@ -1998,20 +2006,36 @@ fn probePipe() void {
 
 /// Inside a harvest: a socket whose receive or poll waits, does not defer,
 /// has not been called back, and whose datagram has landed: it is woken and
-/// later in this batch.
+/// later in this batch. A receive submitted now takes that datagram at
+/// submit, as a real backend's submit tries the receive before it parks
+/// (src/ev/sockreg.zig `submitIo`), and the woken op waits on in its place
+/// for the next one: in the model, the same as a layer receive taking it
+/// (`layerRecv`). Once per child; the run then goes on to its end.
 fn probeDgram() void {
-    for (&M.socks) |*sk| {
+    if (M.probe_fired) return;
+    for (&M.socks, 0..) |*sk, k| {
         const w = sk.waiting orelse continue;
         if (w.deferred or w.completions != 0 or !sk.open or sk.gen != w.gen or sk.qlen() == 0) continue;
         const i = freeSlot() orelse return;
         const s = initSlot(i, .d_recv);
         s.fd = sk.fd;
-        s.target = @intCast((@intFromPtr(sk) - @intFromPtr(&M.socks[0])) / @sizeOf(MSock));
+        s.target = @intCast(k);
         s.gen = sk.gen;
         randomBufs(s, false);
+        s.addr = undefined;
         s.addr_len = @sizeOf(os_net.sockaddr.in);
         s.box = .{ .recvfrom = ev.NetRecvFrom.init(s.fd, .{ .iovecs = s.iov[0..s.n_iov] }, .{}, @ptrCast(&s.addr), &s.addr_len) };
-        probeSubmit(s, "receive", w);
+        const d = takeHead(sk);
+        s.want = d.bytes;
+        s.want_from = d.from_port;
+        s.at_submit = .{ .n = @min(s.room(), d.bytes.len) };
+        if (d.bytes.len > s.room()) M.c.truncated += 1;
+        s.must_by_poll = M.polls + 1 + @intFromBool(M.in_poll);
+        M.probe_fired = true;
+        std.debug.print("op model probe: seed {d} step {d}: a second ev receive on fd {d} behind op #{d}, which is woken and not yet harvested: it takes the datagram at submit\n", .{ M.seed, M.step, s.fd, w.serial });
+        arm(s, false);
+        addToLoop(s.comp());
+        return;
     }
 }
 
@@ -2499,6 +2523,12 @@ test "sim: op model: datagram sockets and a pipe under random sends, receives, p
         total.add(runSeed(s, steps, true));
         n_seeds += 1;
     }
+    if (M.probe == .dgram and M.probe_fired) {
+        // The parent requires this line: the run held every check after
+        // the probe's receive.
+        std.debug.print("op model probe dgram: every seed ran to its end after the probe\n", .{});
+        return;
+    }
     if (M.probe != .none) {
         // The probe never had its chance: the parent fails on this line.
         std.debug.print("op model probe: never reached\n", .{});
@@ -2572,11 +2602,11 @@ test "sim: op model: datagram sockets and a pipe under random sends, receives, p
     try sim.checkDoneMarkers(child_name, res.stderr);
     if (std.c.getenv("ZIO_OP_MODEL_SEED") != null or std.c.getenv("ZIO_OP_MODEL_STEPS") != null) return;
     // The probes: in a run, at the first chance, a second ev op behind a
-    // woken one; the sim must refuse it, naming the woken one's state.
+    // woken one; on a pipe end the sim must refuse it, naming the woken
+    // one's state.
     const probes = [_]struct { []const u8, []const u8 }{
         .{ "recv", "sim: a second ev receive while one is woken and not yet harvested, on sim pipe fd " },
         .{ "send", "sim: a second ev send while one is woken and not yet harvested, on sim pipe fd " },
-        .{ "dgram", "sim: a second ev receive or poll while one is woken and not yet harvested, on sim datagram socket " },
     };
     for (probes) |pr| {
         const pres = try runChild(gpa, pr[0]);
@@ -2597,4 +2627,24 @@ test "sim: op model: datagram sockets and a pipe under random sends, receives, p
         }
         std.debug.print("{s}: refused\n", .{where});
     }
+    // The datagram probe: the second receive takes the woken one's datagram
+    // at submit, and the child then holds every check to its end.
+    const dres = try runChild(gpa, "dgram");
+    defer gpa.free(dres.stdout);
+    defer gpa.free(dres.stderr);
+    const exited_zero = switch (dres.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    const fired = std.mem.indexOf(u8, dres.stderr, "it takes the datagram at submit") != null;
+    const ended = std.mem.indexOf(u8, dres.stderr, "op model probe dgram: every seed ran to its end after the probe") != null;
+    if (!exited_zero or !fired or !ended) {
+        std.debug.print("op model probe dgram: term {any}, probe line {any}, end line {any}; stderr:\n{s}\n", .{ dres.term, fired, ended, dres.stderr });
+        return error.ProbeFailed;
+    }
+    var dit = std.mem.splitScalar(u8, dres.stderr, '\n');
+    while (dit.next()) |line| {
+        if (std.mem.indexOf(u8, line, "it takes the datagram at submit") != null) std.debug.print("{s}\n", .{line});
+    }
+    std.debug.print("op model probe dgram: the second receive took the datagram and the run held\n", .{});
 }

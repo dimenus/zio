@@ -508,6 +508,16 @@ The scripts the gates below use are beside them, in `zio-sim6-tools/` there
 
 ### Done
 
+- **Several ev ops waiting on one datagram socket (t-5120).** The datagram
+  half of round 3's one-waiter rule is gone: a socket holds a queue of
+  receives and polls for reading, oldest first, served as
+  src/ev/sockreg.zig `service` serves them (the protocol above
+  `sim.dgramPark`; the service is `Loop.serviceSimDgram`). Runs with one
+  waiter or none keep every digest. The sim follows kqueue, epoll and the
+  poll backend; io_uring serves the newest waiter first, and the sim does
+  not model that (`sim: dgram waiters parity` has both columns, and the
+  one row where the sim differs from kqueue and epoll: a poll behind a
+  receive that took the only datagram). The pipe half of the rule stands.
 - **Foreign-thread rule (t-4085).** `sim.refuseOtherThread` and
   `refuseDuringRun`, with the rule and its coverage in their doc comments
   (`src/sim.zig`). The enumeration tables are the appendices of 8498d89 and
@@ -634,12 +644,12 @@ in the message of the commit that added it.
    without deferral completes each member once`, the same for pipe sends;
    `sim: pipe: a receive with room on a full pipe wakes the send parked on
    it` (a receive with no room is refused since t-4096: `sim: pipe
-   refuses: a receive of 0 bytes ...`). One waiter at a time (round 3):
-   `sim: pipe refuses: a second ev receive on an end whose receive is woken
-   and not yet harvested`, the same for a send; `sim: dgram ev refuses: a
-   second ev receive on a socket whose receive is woken and not yet
-   harvested, from a callback earlier in the batch`; `sim: dgram ev refuses:
-   two ev ops parked on one socket`. And the op-level model test (below).
+   refuses: a receive of 0 bytes ...`). One waiter at a time on a pipe end
+   (round 3): `sim: pipe refuses: a second ev receive on an end whose
+   receive is woken and not yet harvested`, the same for a send. Several
+   waiters on a datagram socket (t-5120, which replaced round 3's two
+   datagram refusals): the tests of `src/sim_dgram_waiters_test.zig`. And
+   the op-level model test (below).
 5. **Independent limits: holds.** `sim: dgram limits: a small byte budget
    drops by bytes, raising SO_RCVBUF after open lets more in, and queued
    datagrams keep their bytes`; `sim: dgram limits: with a large byte budget,
@@ -814,6 +824,9 @@ F1's guard (`isLive`, `endOp`) was found sound.
   reading. Unresolved means parked, or woken and not yet harvested. A second
   one refuses at submit, whatever it would do, and the refusal names the
   first op's state (`refuseSecondPipeWaiter`, `dgramRefuseSecondWaiter`).
+  **The datagram half is superseded by t-5120:** a datagram socket holds a
+  queue of waiters, served as sockreg serves them (the protocol above
+  `sim.dgramPark`); the pipe half stands.
   Only an ev receive takes a pipe's bytes and only an ev send fills its
   room, so the pipe reparks are gone: an empty end at a receive's harvest,
   or a full pipe at a send's, is now an invariant panic. The datagram
