@@ -192,6 +192,66 @@ const log = @import("../../common.zig").log;
 const EV_ERROR: u16 = 0x4000;
 const EV_EOF: u16 = 0x8000;
 
+const is_darwin = builtin.os.tag.isDarwin();
+
+/// The event record this backend hands the kernel. On Darwin it is the
+/// kevent64 record, because every call there goes through kevent64 (see
+/// `kevent`); elsewhere it is the plain kevent record.
+const Kevent = if (is_darwin) Kevent64 else std.c.Kevent;
+
+/// std.c.kevent64_s with `ext` given a default, so a change literal reads the
+/// same on every kqueue system. Only EVFILT_MACHPORT reads `ext` (a receive
+/// buffer and its size), and this backend never asks the kernel to receive
+/// into one: zero is what kevent's record implied.
+const Kevent64 = extern struct {
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: i64,
+    udata: u64,
+    ext: [2]u64 = .{ 0, 0 },
+};
+
+comptime {
+    if (is_darwin) {
+        const C = std.c.kevent64_s;
+        std.debug.assert(@sizeOf(Kevent64) == @sizeOf(C));
+        for (.{ "ident", "filter", "flags", "fflags", "data", "udata", "ext" }) |name| {
+            std.debug.assert(@offsetOf(Kevent64, name) == @offsetOf(C, name));
+            std.debug.assert(@FieldType(Kevent64, name) == @FieldType(C, name));
+        }
+    }
+}
+
+/// One kqueue call: apply `changes`, then collect up to `events.len` events,
+/// waiting up to `timeout` (null waits without limit).
+///
+/// On Darwin a zero timeout is KEVENT_FLAG_IMMEDIATE, never a zero timespec.
+/// XNU turns a timespec, zero included, into a deadline and waits for it, and
+/// its timer code moves a deadline already in the past about 10 us on. So a
+/// zero-timeout poll with nothing ready sleeps: measured on macOS 26 at about
+/// 13 us a call, against about 0.15 us with the flag. Only kevent64 takes the
+/// flag, and XNU answers EINVAL to kevent64 on a kqueue that kevent has used,
+/// so on Darwin every call on the kqueue, not only the poll, goes through
+/// kevent64. The other kqueue systems keep kevent: whether they sleep the
+/// same way has not been measured.
+fn kevent(kq: i32, changes: []const Kevent, events: []Kevent, timeout: ?*const std.c.timespec) c_int {
+    if (comptime is_darwin) {
+        const immediate = if (timeout) |t| t.sec == 0 and t.nsec == 0 else false;
+        return std.c.kevent64(
+            kq,
+            @ptrCast(changes.ptr),
+            @intCast(changes.len),
+            @ptrCast(events.ptr),
+            @intCast(events.len),
+            .{ .IMMEDIATE = immediate },
+            if (immediate) null else timeout,
+        );
+    }
+    return std.c.kevent(kq, changes.ptr, @intCast(changes.len), events.ptr, @intCast(events.len), timeout);
+}
+
 // std.c has wrong numbers for EVFILT_USER and NOTE_TRIGGER on NetBSD
 // https://github.com/ziglang/zig/pull/25853
 const EVFILT_USER: i16 = switch (builtin.target.os.tag) {
@@ -235,8 +295,8 @@ shared: *SharedState = undefined,
 kqueue_fd: i32 = -1,
 waker_ident: usize = undefined,
 poll_queue: std.AutoHashMapUnmanaged(u64, PollEntry) = .empty,
-change_buffer: std.ArrayList(std.c.Kevent) = .empty,
-events: []std.c.Kevent,
+change_buffer: std.ArrayList(Kevent) = .empty,
+events: []Kevent,
 /// Currently-armed absolute deadline (ns in the boot epoch) for the boot
 /// EVFILT_TIMER, or null if disarmed. Darwin only.
 wall_armed: ?u64 = null,
@@ -256,17 +316,17 @@ pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_s
     };
     errdefer _ = std.c.close(kqueue_fd);
 
-    const events = try allocator.alloc(std.c.Kevent, queue_size);
+    const events = try allocator.alloc(Kevent, queue_size);
     errdefer allocator.free(events);
 
-    var change_buffer = try std.ArrayList(std.c.Kevent).initCapacity(allocator, queue_size);
+    var change_buffer = try std.ArrayList(Kevent).initCapacity(allocator, queue_size);
     errdefer change_buffer.deinit(allocator);
 
     // Use address of self as unique waker ident
     const waker_ident = @intFromPtr(self);
 
     // Register EVFILT_USER for wakeups
-    var changes: [1]std.c.Kevent = .{.{
+    var changes: [1]Kevent = .{.{
         .ident = waker_ident,
         .filter = EVFILT_USER,
         .flags = std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.CLEAR,
@@ -274,7 +334,7 @@ pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_s
         .data = 0,
         .udata = 0,
     }};
-    const rc = std.c.kevent(kqueue_fd, &changes, 1, &.{}, 0, null);
+    const rc = kevent(kqueue_fd, &changes, &.{}, null);
     switch (posix.errno(rc)) {
         .SUCCESS => {},
         else => |err| return unexpectedError(err),
@@ -304,7 +364,7 @@ pub fn deinit(self: *Self) void {
 
 pub fn wake(self: *Self, state: *LoopState) void {
     _ = state;
-    var changes: [1]std.c.Kevent = .{.{
+    var changes: [1]Kevent = .{.{
         .ident = self.waker_ident,
         .filter = EVFILT_USER,
         .flags = 0,
@@ -317,7 +377,7 @@ pub fn wake(self: *Self, state: *LoopState) void {
     // syscall. Retry EINTR; anything else means the waker is broken and
     // every subsequent wake would be lost, so fail loudly.
     while (true) {
-        const rc = std.c.kevent(self.kqueue_fd, &changes, 1, &.{}, 0, null);
+        const rc = kevent(self.kqueue_fd, &changes, &.{}, null);
         switch (posix.errno(rc)) {
             .SUCCESS => return,
             .INTR => continue,
@@ -458,7 +518,7 @@ fn getFflags(completion: *Completion) u32 {
     };
 }
 
-fn reserveChange(self: *Self) !*std.c.Kevent {
+fn reserveChange(self: *Self) !*Kevent {
     return self.change_buffer.addOne(self.allocator);
 }
 
@@ -581,7 +641,7 @@ pub fn unregisterCleanup(self: *Self, fd: NetHandle) void {
 }
 
 /// A no-error event for the optimistic (pre-park) checkCompletion attempt.
-pub fn probeEvent(fd: NetHandle, dir: sockreg.Dir) std.c.Kevent {
+pub fn probeEvent(fd: NetHandle, dir: sockreg.Dir) Kevent {
     return .{
         .ident = @intCast(fd),
         .filter = filterForDir(dir),
@@ -769,15 +829,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
         break :blk &timeout_spec;
     } else null;
 
-    const changes = self.change_buffer.items;
-    const rc = std.c.kevent(
-        self.kqueue_fd,
-        changes.ptr,
-        @intCast(changes.len),
-        self.events.ptr,
-        @intCast(self.events.len),
-        timeout_ptr,
-    );
+    const rc = kevent(self.kqueue_fd, self.change_buffer.items, self.events, timeout_ptr);
     const n: usize = switch (posix.errno(rc)) {
         .SUCCESS => @intCast(rc),
         .INTR => 0, // Interrupted by signal, no events
@@ -858,7 +910,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
 
 const CheckResult = enum { completed, requeue };
 
-fn handleKqueueError(event: *const std.c.Kevent, comptime errnoToError: fn (net.E) anyerror) ?anyerror {
+fn handleKqueueError(event: *const Kevent, comptime errnoToError: fn (net.E) anyerror) ?anyerror {
     const has_error = (event.flags & EV_ERROR) != 0;
     const has_eof = (event.flags & EV_EOF) != 0;
     if (!has_error and !has_eof) return null;
@@ -875,7 +927,7 @@ fn handleKqueueError(event: *const std.c.Kevent, comptime errnoToError: fn (net.
     return errnoToError(@fromBackingInt(@intCast(sock_err)));
 }
 
-pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResult {
+pub fn checkCompletion(comp: *Completion, event: *const Kevent) CheckResult {
     switch (comp.op) {
         .net_connect => {
             if (handleKqueueError(event, net.errnoToConnectError)) |err| {
@@ -1212,5 +1264,74 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
         else => {
             std.debug.panic("unexpected completion type in complete: {}", .{comp.op});
         },
+    }
+}
+
+// The zero-timeout poll is the loop's hot path: while operations are in flight
+// and completions wait, every turn of the loop makes one. A sleep in it is paid
+// on every turn by every task that keeps I/O in flight.
+test "kqueue: a zero-timeout poll with nothing ready returns at once, and still returns a waiting event" {
+    if (comptime !is_darwin) return error.SkipZigTest;
+    if (comptime @import("../../options.zig").options.sim) return error.SkipZigTest;
+    const Loop = @import("../loop.zig").Loop;
+    const Stopwatch = @import("../../time.zig").Stopwatch;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const backend = &loop.backend;
+
+    const pair = try net.socketpair(.unix, .dgram, .ip, .{ .nonblocking = true });
+    defer net.close(pair[0]);
+    defer net.close(pair[1]);
+
+    try std.testing.expect(backend.registerSocket(pair[0], .read, false));
+    // The first poll applies the registration; it has nothing to return.
+    try std.testing.expect(try backend.poll(&loop.state, .zero));
+
+    var samples: [1001]time.TimeInt = undefined;
+    for (&samples) |*sample| {
+        var watch = Stopwatch.start();
+        const timed_out = try backend.poll(&loop.state, .zero);
+        sample.* = watch.read().toNanoseconds();
+        try std.testing.expect(timed_out);
+    }
+    std.mem.sort(time.TimeInt, &samples, {}, std.sort.asc(time.TimeInt));
+    const median_ns = samples[samples.len / 2];
+    // A zero timespec measured about 13 us a call on macOS 26, the flag about
+    // 0.15 us. The bound sits far from both, so neither a slow machine nor a
+    // kernel that shortens the sleep a little moves the verdict.
+    if (median_ns >= 3_000) {
+        std.debug.print("zero-timeout kqueue poll: median {d} ns a call, bound 3000 ns\n", .{median_ns});
+        return error.TestUnexpectedResult;
+    }
+
+    // The control: the same poll still returns an event that is waiting, once
+    // (the registration is edge-triggered).
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(pair[1], "x", 1));
+    try std.testing.expect(!try backend.poll(&loop.state, .zero));
+    try std.testing.expect(try backend.poll(&loop.state, .zero));
+}
+
+test "kqueue: a poll with a 5 ms timeout and nothing ready still waits it out" {
+    if (comptime @import("../../options.zig").options.sim) return error.SkipZigTest;
+    const Loop = @import("../loop.zig").Loop;
+    const Stopwatch = @import("../../time.zig").Stopwatch;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+    const backend = &loop.backend;
+
+    for (0..3) |_| {
+        var watch = Stopwatch.start();
+        try std.testing.expect(try backend.poll(&loop.state, .fromMilliseconds(5)));
+        const elapsed_us = watch.read().toMicroseconds();
+        // The kernel may wake late (timer leeway, a loaded machine), never
+        // early by more than clock rounding.
+        if (elapsed_us < 4_500 or elapsed_us > 250_000) {
+            std.debug.print("5 ms kqueue poll took {d} us\n", .{elapsed_us});
+            return error.TestUnexpectedResult;
+        }
     }
 }
