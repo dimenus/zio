@@ -1335,3 +1335,35 @@ test "kqueue: a poll with a 5 ms timeout and nothing ready still waits it out" {
         }
     }
 }
+
+// The third timeout case: no limit. A loop with nothing to do sleeps here, so a
+// poll that returns at once instead spins a core and fails nothing else.
+test "kqueue: a poll with no timeout and nothing ready stays in the kernel until wake" {
+    if (comptime @import("../../options.zig").options.sim) return error.SkipZigTest;
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Loop = @import("../loop.zig").Loop;
+    const Stopwatch = @import("../../time.zig").Stopwatch;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const Waker = struct {
+        fn run(l: *Loop) void {
+            time.sleep(.fromMilliseconds(20));
+            l.backend.wake(&l.state);
+        }
+    };
+    var watch = Stopwatch.start();
+    const thread = try std.Thread.spawn(.{}, Waker.run, .{&loop});
+    // Returns only by the wake: an EVFILT_USER event, so not a timeout. A wake
+    // that never arrives hangs the test, which is its loud failure.
+    const timed_out = loop.backend.poll(&loop.state, .max);
+    const elapsed_us = watch.read().toMicroseconds();
+    thread.join();
+    if (elapsed_us < 15_000) {
+        std.debug.print("unbounded kqueue poll returned after {d} us, before the wake at 20 ms\n", .{elapsed_us});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(!try timed_out);
+}
