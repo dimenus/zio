@@ -681,7 +681,7 @@ pub fn connect(fd: fd_t, addr: *const sockaddr, addr_len: socklen_t) ConnectErro
         // only the native backends call this.
         if (sim.isStreamFd(fd)) sim.panic("sim: the socket layer's connect on sim stream socket {d}: not reached under sim (only the native backends call it)", .{fd});
         if (sim.isDgramFd(fd)) {
-            if (addr_len >= @sizeOf(sockaddr) and addr.family == AF.UNSPEC) sim.panic("sim: connect with AF_UNSPEC (a disconnect) on sim datagram socket {d} is not simulated", .{fd});
+            if (addr_len >= @sizeOf(sockaddr) and addr.family == AF.UNSPEC) return sim.dgramDisconnect(fd);
             return sim.dgramConnect(fd, simAddr("connect", addr, addr_len));
         }
         sim.refuseSimFd(@src(), fd);

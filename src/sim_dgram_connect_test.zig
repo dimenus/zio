@@ -5,7 +5,7 @@
 // the comment above `dgramConnect` in sim.zig.
 //
 // How they run:
-// - The parity table (`sim: dgram connect parity`) runs 17 rows through
+// - The parity table (`sim: dgram connect parity`) runs its rows through
 //   zio's API: in a build without sim on real loopback sockets, checked
 //   against the host kernel's column; in a sim build in a sim run, checked
 //   against the sim's column. On Linux run it in an io_uring and an epoll
@@ -187,9 +187,52 @@ const Got = struct {
     r17_send: Res = .{},
     r17_its_recv: Res = .{},
     r17_c_recv: Res = .{},
+    // 26: a disconnect (AF_UNSPEC) of a socket bound to 127.0.0.1, then a
+    // connect again (t-5199). Null where not measured (Linux) or refused (the
+    // sim with no profile, or under `.linux`).
+    r26_disconnect: ?Res = null,
+    r26_peer_null: ?bool = null,
+    r26_local_any_same_port: ?bool = null,
+    r26_stranger_lands: ?bool = null,
+    r26_connect: ?Res = null,
+    r26_local_lo: ?bool = null,
+    r26_peer_again: ?bool = null,
+    r26_filtered_again: ?bool = null,
+    // 27: an error pending across a disconnect: the next connect takes it
+    // (a), or a receive while disconnected does (b).
+    r27_disconnect: ?Res = null,
+    r27_connect: ?Res = null,
+    r27_peer: ?bool = null,
+    r27_recv: ?Res = null,
+    r27b_recv: ?Res = null,
+    r27b_connect: ?Res = null,
 };
 
-const macos_col: Got = .{
+const no_family: Res = .{ .err = error.AddressFamilyUnsupported };
+
+/// Rows 26 and 27 as measured on macOS 25.6 (kqueue), 3 runs, and as a
+/// standalone C program there: a disconnect answers EAFNOSUPPORT after it
+/// disconnects; a connect with an error pending connects and answers it.
+fn withDisconnectRows(g0: Got) Got {
+    var g = g0;
+    g.r26_disconnect = no_family;
+    g.r26_peer_null = true;
+    g.r26_local_any_same_port = true;
+    g.r26_stranger_lands = true;
+    g.r26_connect = ok0;
+    g.r26_local_lo = true;
+    g.r26_peer_again = true;
+    g.r26_filtered_again = true;
+    g.r27_disconnect = no_family;
+    g.r27_connect = refused;
+    g.r27_peer = true;
+    g.r27_recv = would_block;
+    g.r27b_recv = refused;
+    g.r27b_connect = ok0;
+    return g;
+}
+
+const macos_col: Got = withDisconnectRows(.{
     .r1_local_lo = true,
     .r1_same_port = true,
     .r1_peer = true,
@@ -239,10 +282,33 @@ const macos_col: Got = .{
     .r25_sendto = refused,
     .r25_recv = would_block,
     .r25_other_got = would_block,
-};
+});
 
+/// Rows 26 and 27 left out: not measured (Linux) or refused (the sim with no
+/// profile, or under `.linux`).
+fn withoutDisconnectRows(g0: Got) Got {
+    var g = g0;
+    g.r26_disconnect = null;
+    g.r26_peer_null = null;
+    g.r26_local_any_same_port = null;
+    g.r26_stranger_lands = null;
+    g.r26_connect = null;
+    g.r26_local_lo = null;
+    g.r26_peer_again = null;
+    g.r26_filtered_again = null;
+    g.r27_disconnect = null;
+    g.r27_connect = null;
+    g.r27_peer = null;
+    g.r27_recv = null;
+    g.r27b_recv = null;
+    g.r27b_connect = null;
+    return g;
+}
+
+/// Rows 26 and 27 are not measured on Linux: null, and not run there.
 const linux_col: Got = blk: {
     var g = macos_col;
+    g = withoutDisconnectRows(g);
     // sendto with an address sends there.
     g.r5_to_peer = ok1;
     g.r5_to_other = ok1;
@@ -266,6 +332,7 @@ const linux_col: Got = blk: {
 /// With no profile, rows 5, 6's poll and 11 refuse too (death tests below).
 fn simColumn(p: ?sim.DatagramProfile) Got {
     var g = if (p == .linux) linux_col else macos_col;
+    if (p != .macos) g = withoutDisconnectRows(g);
     g.r13_same = null;
     g.r13_other = null;
     g.r15_send = .{ .err = error.OperationNotSupported };
@@ -521,6 +588,57 @@ const parity = struct {
         got.r17_c_recv = recvNow(c.handle);
     }
 
+    fn disconnect(fd: i32) Res {
+        var sa = std.mem.zeroes(os_net.sockaddr);
+        sa.family = os_net.AF.UNSPEC;
+        return res(os_net.connect(fd, &sa, @sizeOf(os_net.sockaddr)));
+    }
+
+    fn row26() !void {
+        const p = try bound(lo, 0);
+        defer p.close();
+        const stranger = try bound(lo, 0);
+        defer stranger.close();
+        var c = try bound(lo, 0);
+        defer c.close();
+        const port = try portOf(c);
+        try c.connect(addr(lo, try portOf(p)), .{});
+        got.r26_disconnect = disconnect(c.handle);
+        got.r26_peer_null = try peer(c.handle) == null;
+        got.r26_local_any_same_port = std.meta.eql(try local(c.handle), sim.Ip4{ .ip = any, .port = port });
+        _ = try stranger.sendTo(addr(lo, port), "s", .none);
+        try pause();
+        const a = recvNowFrom(c.handle);
+        got.r26_stranger_lands = a[0].n == 1 and a[1] == try portOf(stranger);
+        got.r26_connect = res(c.connect(addr(lo, try portOf(p)), .{}));
+        got.r26_local_lo = std.meta.eql(try local(c.handle), sim.Ip4{ .ip = lo, .port = port });
+        got.r26_peer_again = std.meta.eql(try peer(c.handle), sim.Ip4{ .ip = lo, .port = try portOf(p) });
+        _ = try stranger.sendTo(addr(lo, port), "t", .none);
+        _ = try p.sendTo(addr(lo, port), "pp", .none);
+        try pause();
+        const b = recvNowFrom(c.handle);
+        got.r26_filtered_again = b[0].n == 2 and b[1] == try portOf(p) and std.meta.eql(recvNow(c.handle), would_block);
+    }
+
+    fn row27() !void {
+        const x = try closedPort();
+        var c = try connected(x);
+        defer c.close();
+        _ = try c.send("x", .none);
+        try pause();
+        got.r27_disconnect = disconnect(c.handle);
+        got.r27_connect = res(c.connect(addr(lo, x), .{}));
+        got.r27_peer = std.meta.eql(try peer(c.handle), sim.Ip4{ .ip = lo, .port = x });
+        got.r27_recv = recvNow(c.handle);
+        var d = try connected(x);
+        defer d.close();
+        _ = try d.send("y", .none);
+        try pause();
+        _ = disconnect(d.handle);
+        got.r27b_recv = recvNow(d.handle);
+        got.r27b_connect = res(d.connect(addr(lo, x), .{}));
+    }
+
     fn row25() !void {
         const p = try bound(lo, 0);
         defer p.close();
@@ -558,6 +676,11 @@ const parity = struct {
         try row16();
         try row17();
         try row25();
+        // Measured on macOS only; simulated under `.macos` only.
+        if (if (in_sim) sim.datagramProfile() == .macos else host_kernel == .macos) {
+            try row26();
+            try row27();
+        }
     }
 
     fn check(k: Kernel) !void {
@@ -596,7 +719,7 @@ const parity = struct {
 
 const host_kernel: Kernel = if (builtin.os.tag.isDarwin()) .macos else .linux;
 
-test "sim: dgram connect parity: 17 rows through zio.net, on this host's kernel without sim, in a sim run with sim" {
+test "sim: dgram connect parity: rows 1 to 17 and 25 to 27 through zio.net, on this host's kernel without sim, in a sim run with sim" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     if (comptime sim.compiled_in) {
         try parity.inSim(null);
@@ -1083,8 +1206,8 @@ test "sim: dgram connect refuses: a second connect" {
     }.body);
 }
 
-test "sim: dgram connect refuses: a disconnect (AF_UNSPEC)" {
-    try t1.refusal("sim: dgram connect refuses: a disconnect (AF_UNSPEC)", "sim: connect with AF_UNSPEC (a disconnect) on sim datagram socket 100033 is not simulated", null, struct {
+test "sim: dgram connect refuses: a disconnect (AF_UNSPEC), with no datagram profile" {
+    try t1.refusal("sim: dgram connect refuses: a disconnect (AF_UNSPEC), with no datagram profile", "sim: a disconnect (connect with AF_UNSPEC) on sim datagram socket 100033: the kernels differ here, and this run set no datagram profile (sim.setDatagramProfile(.linux or .macos), before its first datagram socket)", null, struct {
         fn body() !void {
             const p = try bound(lo, 0);
             defer p.close();
@@ -1093,6 +1216,30 @@ test "sim: dgram connect refuses: a disconnect (AF_UNSPEC)" {
             var sa = std.mem.zeroes(os_net.sockaddr);
             sa.family = os_net.AF.UNSPEC;
             try os_net.connect(c.handle, &sa, @sizeOf(os_net.sockaddr));
+        }
+    }.body);
+}
+
+test "sim: dgram connect refuses: a disconnect (AF_UNSPEC) under the linux profile" {
+    try t1.refusal("sim: dgram connect refuses: a disconnect (AF_UNSPEC) under the linux profile", "sim: a disconnect (connect with AF_UNSPEC) on sim datagram socket 100033 under the linux profile: Linux's answer is not measured here; not simulated", null, struct {
+        fn body() !void {
+            sim.setDatagramProfile(.linux);
+            const p = try bound(lo, 0);
+            defer p.close();
+            const c = try connected(49152);
+            defer c.close();
+            _ = parity.disconnect(c.handle);
+        }
+    }.body);
+}
+
+test "sim: dgram connect refuses: a disconnect (AF_UNSPEC) of an unconnected socket" {
+    try t1.refusal("sim: dgram connect refuses: a disconnect (AF_UNSPEC) of an unconnected socket", "sim: a disconnect of unconnected sim datagram socket 100032: not simulated", null, struct {
+        fn body() !void {
+            sim.setDatagramProfile(.macos);
+            const u = try bound(lo, 0);
+            defer u.close();
+            _ = parity.disconnect(u.handle);
         }
     }.body);
 }

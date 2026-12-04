@@ -1538,7 +1538,8 @@ const Dgram = struct {
     /// socket.
     peer: ?Ip4 = null,
     /// The pending error of a connected socket: an ICMP port unreachable
-    /// landed, and the next send or receive takes it (`ConnectionRefused`).
+    /// landed, and the next send or receive takes it (`ConnectionRefused`);
+    /// a disconnect keeps it, and the next connect takes it (row 27).
     /// One slot, as both kernels keep it (`so_error`, `sk_err`).
     refused: bool = false,
 };
@@ -1969,7 +1970,8 @@ pub fn dgramEnableDestinationAddress(fd: i32) void {
 //   10). `getsockopt` `SO_ERROR` returns ECONNREFUSED and clears it (row 8).
 //   `recvmsg` on a socket with destination addresses on takes it too; it
 //   still refuses a call that would return a datagram or would block.
-//   An unconnected socket never has one (row 12).
+//   An unconnected socket never takes one (row 12); one disconnected keeps
+//   the one it had (row 27).
 // - **The datagram profile** (`DatagramProfile`), where the kernels differ:
 //   - row 5, a send with an address on a connected socket: `.macos` fails it
 //     `Unexpected` (macOS's EISCONN, as zio maps it: `SendError` has no name
@@ -1991,9 +1993,25 @@ pub fn dgramEnableDestinationAddress(fd: i32) void {
 //   now answers `SocketUnconnected`; `sendmsg` with no address panics with
 //   another text, after the send flags and the fd are checked).
 //
+// - **A disconnect** (t-5199): `connect` with an `AF_UNSPEC` address on a
+//   connected socket (`dgramDisconnect`), then a `connect` again, so the
+//   kernel picks the source address again. Under the `.macos` profile only,
+//   as macOS 25.6 answered on loopback (rows 26 and 27; xnu's
+//   `soconnectlock` disconnects a connected datagram socket before the
+//   protocol's connect, `udp_disconnect` puts `inp_laddr` back to
+//   INADDR_ANY, and `in_pcbladdr` then refuses the family): the peer goes,
+//   the local address goes back to the wildcard (also for a socket bound to
+//   127.0.0.1) and keeps its port, and the call answers
+//   `AddressFamilyUnsupported`. A datagram from any source lands again. An
+//   error pending stays: a send or a receive takes it as on any socket, and
+//   the next `connect` connects and then answers `ConnectionRefused`, the
+//   error taken (row 27). With no profile, and under `.linux` (its answer
+//   is not measured here), a disconnect refuses.
+//
 // Refused by name (a panic): a second connect, to any peer (both kernels
 // allow it and replace the peer, row 13: not simulated); a disconnect
-// (`AF_UNSPEC`); a connect to a port 0, a non-loopback or a wildcard
+// (`AF_UNSPEC`) with no profile, under `.linux`, or of an unconnected
+// socket; a connect to a port 0, a non-loopback or a wildcard
 // address; a connect that makes an inexact `Ghost`'s four-tuple (or any
 // ghost's, in a run that set a fault rule) before its bound, or whose
 // four-tuple's overflow bucket is live; a late harvest, or a socket call
@@ -2039,8 +2057,10 @@ fn needDgramProfile(comptime row: []const u8, fd: i32) DatagramProfile {
 }
 
 /// `connect` on a datagram socket: fixes the peer (the connected-socket
-/// protocol above). `to` is the address the caller gave.
-pub fn dgramConnect(fd: i32, to: Ip4) void {
+/// protocol above). `to` is the address the caller gave. A socket with an
+/// error pending (one left from before a disconnect, `dgramDisconnect`) is
+/// connected and then answers `ConnectionRefused`, the error taken (row 27).
+pub fn dgramConnect(fd: i32, to: Ip4) error{ConnectionRefused}!void {
     refuseOtherThread("sim socket connect");
     const d = dgramSlot("connect", fd);
     if (d.peer != null) panic("sim: a second connect on sim datagram socket {d}: both kernels allow it and replace the peer; not simulated", .{fd});
@@ -2056,6 +2076,33 @@ pub fn dgramConnect(fd: i32, to: Ip4) void {
     d.local = local;
     d.peer = to;
     dgram_connect_used = true;
+    // Only a socket that was connected and disconnected can hold one here:
+    // an unconnected socket never takes one (row 12), and a disconnect is
+    // simulated under `.macos` alone. xnu's `connectit` (bsd/kern/
+    // uipc_syscalls.c) returns `so_error` and clears it after the protocol's
+    // connect succeeded.
+    if (d.refused) {
+        d.refused = false;
+        return error.ConnectionRefused;
+    }
+}
+
+/// `connect` with `AF_UNSPEC` on a connected datagram socket: a disconnect
+/// (the connected-socket protocol above, "A disconnect"). Under `.macos`
+/// alone: the peer goes, the local address goes back to the wildcard with
+/// its port, any error pending stays, and the call answers
+/// `AddressFamilyUnsupported` (rows 26 and 27).
+pub fn dgramDisconnect(fd: i32) error{AddressFamilyUnsupported}!void {
+    refuseOtherThread("sim socket disconnect");
+    const d = dgramSlot("disconnect", fd);
+    switch (needDgramProfile("a disconnect (connect with AF_UNSPEC)", fd)) {
+        .macos => {},
+        .linux => panic("sim: a disconnect (connect with AF_UNSPEC) on sim datagram socket {d} under the linux profile: Linux's answer is not measured here; not simulated", .{fd}),
+    }
+    if (d.peer == null) panic("sim: a disconnect of unconnected sim datagram socket {d}: not simulated", .{fd});
+    d.peer = null;
+    d.local.ip = .{ 0, 0, 0, 0 };
+    return error.AddressFamilyUnsupported;
 }
 
 fn ghostBucket(sender: Ip4, dead: Ip4) usize {
